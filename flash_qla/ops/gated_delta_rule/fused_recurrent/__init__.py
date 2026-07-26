@@ -19,7 +19,22 @@ if tilelang.contrib.nvcc.get_target_compute_version() == "9.0":
         fused_recurrent_gdr_replay_fwd,
     )
 else:
-    raise ValueError("FlashQLA now support sm90 only.")
+    # SM80 port covers only the chunk/prefill path; the recurrent decode /
+    # verify / replay kernels stay Hopper-only. Export call-time stubs so
+    # `import flash_qla` works on Ampere.
+    def _sm90_only(*args, **kwargs):
+        raise NotImplementedError(
+            "FlashQLA recurrent kernels are Hopper-only; the SM80 port covers "
+            "the chunk (prefill) path only."
+        )
+
+    fused_recurrent_gdr_fwd = _sm90_only
+    fused_recurrent_gdr_verify_fwd = _sm90_only
+    fused_recurrent_gdr_verify_gated_fwd = _sm90_only
+    fused_recurrent_gdr_verify_prepass = _sm90_only
+    get_prepass_scratch = _sm90_only
+    should_use_prepass = _sm90_only
+    fused_recurrent_gdr_replay_fwd = _sm90_only
 
 __all__ = [
     "fused_recurrent_gdr_fwd",

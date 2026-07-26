@@ -7,11 +7,23 @@ import tilelang
 from flash_qla.utils import l2norm
 from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
 
-if tilelang.contrib.nvcc.get_target_compute_version() == "9.0":
+_COMPUTE_VERSION = tilelang.contrib.nvcc.get_target_compute_version()
+if _COMPUTE_VERSION == "9.0":
     from .hopper import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
+    from .cp_context import intra_card_cp_preprocess
+elif _COMPUTE_VERSION == "8.0":
+    # Forward/inference-only Ampere port; bwd raises, intra-card CP is not
+    # ported (auto_cp must stay off — enforced below).
+    from .sm80 import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
+
+    def intra_card_cp_preprocess(*args, **kwargs):
+        raise NotImplementedError(
+            "FlashQLA intra-card CP is not ported to SM80 (set auto_cp=False)."
+        )
 else:
-    raise ValueError("FlashQLA now support sm90 only.")
-from .cp_context import intra_card_cp_preprocess
+    raise ValueError(
+        f"FlashQLA supports sm90 (full) and sm80 (fwd-only); got {_COMPUTE_VERSION}."
+    )
 
 
 def chunk_gated_delta_rule_fwd(
