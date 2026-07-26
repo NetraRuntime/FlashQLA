@@ -132,8 +132,9 @@ def tilelang_fused_chunk_gdr_fwd_sm80(
             ag_shared = T.alloc_shared((block_S, block_S), dtype=qkva_dtype)
             h_shared = T.alloc_shared((DK, block_DV), dtype=qkva_dtype)
             w_shared = T.alloc_shared((block_S, block_DV), dtype=qkva_dtype)
+            # vd_shared doubles as the V' buffer: the O gemm consumes Vd
+            # before V' overwrites it (write-after-read, implicit sync).
             vd_shared = T.alloc_shared((block_S, block_DV), dtype=qkva_dtype)
-            vn_shared = T.alloc_shared((block_S, block_DV), dtype=qkva_dtype)
             p_shared = T.alloc_shared((block_S, block_S), dtype=qkva_dtype)
             # o must stage through shared before the global write: a direct
             # fragment->global copy scatters each thread's mma-layout elements
@@ -281,13 +282,13 @@ def tilelang_fused_chunk_gdr_fwd_sm80(
                 # ---- V' = g_last/g * Vd ; S = g_last * S + K^T @ V'
                 for j_s, j_v in T.Parallel(block_S, block_DV):
                     v_fragment[j_s, j_v] *= g_rev_exp_shared[j_s]
-                T.copy(v_fragment, vn_shared)
+                T.copy(v_fragment, vd_shared)
                 g_last_local[0] = g_exp_shared[block_S - 1]
                 for j_k, j_v in T.Parallel(DK, block_DV):
                     h_fragment[j_k, j_v] *= g_last_local[0]
                 T.gemm_v1(
                     k_shared,
-                    vn_shared,
+                    vd_shared,
                     h_fragment,
                     transpose_A=True,
                     clear_accum=False,
