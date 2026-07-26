@@ -135,6 +135,11 @@ def tilelang_fused_chunk_gdr_fwd_sm80(
             vd_shared = T.alloc_shared((block_S, block_DV), dtype=qkva_dtype)
             vn_shared = T.alloc_shared((block_S, block_DV), dtype=qkva_dtype)
             p_shared = T.alloc_shared((block_S, block_S), dtype=qkva_dtype)
+            # o must stage through shared before the global write: a direct
+            # fragment->global copy scatters each thread's mma-layout elements
+            # into uncoalesced stores (measured 9x off bandwidth, 0.31 ms for
+            # a 64 MB store at 1x8192 — kernel_profile 2026-07-26).
+            o_shared = T.alloc_shared((block_S, block_DV), dtype=o_dtype)
 
             h_fragment = T.alloc_fragment((DK, block_DV), dtype=accum_dtype)
             o_fragment = T.alloc_fragment((block_S, block_DV), dtype=accum_dtype)
@@ -255,9 +260,10 @@ def tilelang_fused_chunk_gdr_fwd_sm80(
                 T.gemm_v1(p_shared, vd_shared, o_fragment, clear_accum=False)
 
                 if store_o:
+                    T.copy(o_fragment, o_shared)
                     if right <= seq_end_idx:
                         T.copy(
-                            o_fragment,
+                            o_shared,
                             o[
                                 batch_idx,
                                 left:right,
@@ -269,7 +275,7 @@ def tilelang_fused_chunk_gdr_fwd_sm80(
                         for j_s, j_v in T.Parallel(block_S, block_DV):
                             if left + j_s < seq_end_idx:
                                 o[batch_idx, left + j_s, bh, bv * block_DV + j_v] = (
-                                    o_fragment[j_s, j_v]
+                                    o_shared[j_s, j_v]
                                 )
 
                 # ---- V' = g_last/g * Vd ; S = g_last * S + K^T @ V'
