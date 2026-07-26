@@ -52,6 +52,7 @@ def tilelang_fused_chunk_gdr_fwd_sm80(
     is_varlen,
     block_DV=64,
     threads=256,
+    num_stages=2,
 ):
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
@@ -125,6 +126,10 @@ def tilelang_fused_chunk_gdr_fwd_sm80(
                 (block_S), dtype=accum_dtype, scope="shared"
             )
 
+            # Ag gets its own buffer (the Hopper kernel overwrites a_shared in
+            # place, but the pipeline planner cannot double-buffer a region
+            # written by both the async-load stage and a compute stage).
+            ag_shared = T.alloc_shared((block_S, block_S), dtype=qkva_dtype)
             h_shared = T.alloc_shared((DK, block_DV), dtype=qkva_dtype)
             w_shared = T.alloc_shared((block_S, block_DV), dtype=qkva_dtype)
             vd_shared = T.alloc_shared((block_S, block_DV), dtype=qkva_dtype)
@@ -151,7 +156,11 @@ def tilelang_fused_chunk_gdr_fwd_sm80(
             else:
                 T.clear(h_fragment)
 
-            for i_s in T.serial(num_iters):
+            # Software pipelining: iteration i+1's global->shared copies are
+            # independent of the h_fragment recurrence, so TileLang can
+            # double-buffer them as cp.async while iteration i computes —
+            # the SM80 stand-in for Hopper's producer warps.
+            for i_s in T.Pipelined(num_iters, num_stages=num_stages):
                 left = seq_start_idx + i_s * block_S
                 right = left + block_S
 
@@ -222,7 +231,7 @@ def tilelang_fused_chunk_gdr_fwd_sm80(
                 for j_s, j_t in T.Parallel(block_S, block_S):
                     a_fragment[j_s, j_t] *= b_shared[j_t]
                 for j_s, j_t in T.Parallel(block_S, block_S):
-                    a_shared[j_s, j_t] = a_fragment[j_s, j_t]
+                    ag_shared[j_s, j_t] = a_fragment[j_s, j_t]
 
                 # ---- U = K @ S ; W = V - g * U
                 T.gemm_v1(k_shared, h_shared, u_fragment, clear_accum=True)
@@ -233,7 +242,7 @@ def tilelang_fused_chunk_gdr_fwd_sm80(
                 T.copy(u_fragment, w_shared)
 
                 # ---- Vd = Ag @ W
-                T.gemm_v1(a_shared, w_shared, v_fragment, clear_accum=True)
+                T.gemm_v1(ag_shared, w_shared, v_fragment, clear_accum=True)
                 T.copy(v_fragment, vd_shared)
 
                 # ---- O = s*g*(Q @ S) + (s*G*P) @ Vd
@@ -342,15 +351,16 @@ def fused_gdr_fwd(
     )
     o = torch.empty_like(v)
 
-    # Ampere occupancy heuristic. block_DV is capped at 64 (not Hopper's 128):
-    # the resident h_fragment [128, block_DV] fp32 plus the accumulator
-    # fragments already sit near the 255-reg/thread ceiling at 64. Smaller DV
-    # blocks buy CTAs when the grid is short.
-    grid_size = real_batch_size * H
-    if grid_size * 2 >= TARGET_NUM_CTAS:
-        block_DV = 64
-    else:
-        block_DV = 32
+    # block_DV=64 measured fastest at EVERY probed geometry on A100
+    # (flashqla_sm80_probe_a100.py sweep 2026-07-26): bdv32 quadruples q/k
+    # load duplication and thins the gemms, losing even on short grids where
+    # it buys CTAs; bdv128 blows the 255-reg budget. Env overrides kept for
+    # sweeps: NETRA_FQLA_SM80_BLOCK_DV / _THREADS / _STAGES.
+    import os as _os
+
+    block_DV = int(_os.environ.get("NETRA_FQLA_SM80_BLOCK_DV", "64"))
+    threads = int(_os.environ.get("NETRA_FQLA_SM80_THREADS", "256"))
+    num_stages = int(_os.environ.get("NETRA_FQLA_SM80_STAGES", "2"))
 
     kernel = tilelang_fused_chunk_gdr_fwd_sm80(
         H,
@@ -374,6 +384,8 @@ def fused_gdr_fwd(
         store_o=output_o,
         is_varlen=is_varlen,
         block_DV=block_DV,
+        threads=threads,
+        num_stages=num_stages,
     )
     kernel(
         q,
